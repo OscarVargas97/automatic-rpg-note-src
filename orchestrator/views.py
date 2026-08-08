@@ -12,7 +12,7 @@ from .models import (
     normalize_windows_path,
     vault_exists,
 )
-from .tasks import transcribe_job
+from .tasks import run_generate_summary, transcribe_job
 
 
 def _default_vault_base() -> Path:
@@ -202,4 +202,58 @@ def job_create(request, project_id):
 
 def job_status(request, job_id):
     job = get_object_or_404(TranscriptionJob, pk=job_id)
+    return render(request, "orchestrator/_job_row.html", {"job": job})
+
+
+def job_generate_summary(request, job_id):
+    """Kicks off the background generation of a finished job's session summary, filtered to
+    the speaker picked as the máster (source of truth per TSK-7). The actual work — and its
+    log — happens in run_generate_summary, a Huey task like transcribe_job: the app starts
+    Huey's own consumer automatically (orchestrator/apps.py), so this doesn't need a
+    separate `make huey` command, while keeping the durable queue — the "generating" state
+    survives a page reload, or the request never finishing. Once partida_path is set, this
+    can't be run again for the same job — use job_discard_summary first."""
+    job = get_object_or_404(TranscriptionJob, pk=job_id)
+    if request.method != "POST":
+        return HttpResponseBadRequest("Método no permitido")
+    if job.status != TranscriptionJob.DONE:
+        return HttpResponseBadRequest("El trabajo todavía no terminó de transcribirse.")
+    if job.partida_path:
+        return HttpResponseBadRequest("Este trabajo ya tiene un resumen generado.")
+    if job.summary_status == TranscriptionJob.SUMMARY_IN_PROGRESS:
+        return HttpResponseBadRequest("Ya se está generando el resumen de este trabajo.")
+
+    master_speaker = request.POST.get("master_speaker", "").strip()
+    job.summary_status = TranscriptionJob.SUMMARY_IN_PROGRESS
+    job.summary_log = ""
+    job.summary_live_preview = ""
+    job.summary_error_message = ""
+    job.save(
+        update_fields=[
+            "summary_status",
+            "summary_log",
+            "summary_live_preview",
+            "summary_error_message",
+            "updated_at",
+        ]
+    )
+
+    run_generate_summary(job.pk, master_speaker)
+
+    return render(request, "orchestrator/_job_row.html", {"job": job})
+
+
+def job_discard_summary(request, job_id):
+    """Forgets a job's generated (or errored) summary so it can be generated again — Tema
+    #7. Not allowed mid-generation: there's a Huey task running for this job, and nothing
+    here stops it. Never touches the Partida note file itself (see
+    TranscriptionJob.discard_summary)."""
+    job = get_object_or_404(TranscriptionJob, pk=job_id)
+    if request.method != "POST":
+        return HttpResponseBadRequest("Método no permitido")
+    if job.summary_status == TranscriptionJob.SUMMARY_IN_PROGRESS:
+        return HttpResponseBadRequest("No se puede descartar mientras se está generando.")
+
+    job.discard_summary()
+
     return render(request, "orchestrator/_job_row.html", {"job": job})

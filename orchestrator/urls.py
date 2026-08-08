@@ -25,4 +25,14 @@ urlpatterns = [
         name="job_create",
     ),
     path("jobs/<int:job_id>/status/", views.job_status, name="job_status"),
+    path(
+        "jobs/<int:job_id>/generate-summary/",
+        views.job_generate_summary,
+        name="job_generate_summary",
+    ),
+    path(
+        "jobs/<int:job_id>/discard-summary/",
+        views.job_discard_summary,
+        name="job_discard_summary",
+    ),
 ]
