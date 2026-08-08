@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 
 from django.db import models
+from django.utils import timezone
 
 # Literal folder names of the campaign vault schema — defined by
 # docs/diseno-del-sistema/Esquema del vault de campaña.md, not free to translate: this is
@@ -97,6 +98,55 @@ class TranscriptionJob(models.Model):
     )
     raw_path = models.CharField(max_length=1000, blank=True, default="")
     error_message = models.TextField(blank=True, default="")
+    master_speaker = models.CharField(
+        max_length=50,
+        blank=True,
+        default="",
+        help_text="Speaker label picked as the game master for the session summary. "
+        "Empty means the summary was generated without distinguishing speakers.",
+    )
+    partida_path = models.CharField(
+        max_length=1000,
+        blank=True,
+        default="",
+        help_text="Filesystem path of the Partida note this job's summary was written to, "
+        "if the summary has been generated.",
+    )
+    summary_input_tokens = models.PositiveIntegerField(null=True, blank=True)
+    summary_output_tokens = models.PositiveIntegerField(null=True, blank=True)
+    summary_cost_usd = models.FloatField(
+        null=True,
+        blank=True,
+        help_text="Estimated equivalent cost reported by Claude Code for this job's "
+        "summary call — not a real reading of subscription quota, just for reference.",
+    )
+    SUMMARY_NOT_STARTED = "not_started"
+    SUMMARY_IN_PROGRESS = "in_progress"
+    SUMMARY_DONE = "done"
+    SUMMARY_ERROR = "error"
+    SUMMARY_STATUS_CHOICES = [
+        (SUMMARY_NOT_STARTED, "Sin generar"),
+        (SUMMARY_IN_PROGRESS, "Generando"),
+        (SUMMARY_DONE, "Listo"),
+        (SUMMARY_ERROR, "Error"),
+    ]
+    summary_status = models.CharField(
+        max_length=20, choices=SUMMARY_STATUS_CHOICES, default=SUMMARY_NOT_STARTED
+    )
+    summary_log = models.TextField(
+        blank=True,
+        default="",
+        help_text="Phase-by-phase progress log for the background summary generation "
+        "(Tema #7, ronda 3).",
+    )
+    summary_live_preview = models.TextField(
+        blank=True,
+        default="",
+        help_text="Tema #7 ronda 4: overwritten (not appended) as the summary streams in — "
+        "either a 'Pensando…' status or the recap text being written so far. Cleared once "
+        "summary_status leaves 'in_progress'.",
+    )
+    summary_error_message = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -105,6 +155,57 @@ class TranscriptionJob(models.Model):
 
     def __str__(self) -> str:
         return f"Job #{self.pk} — {self.project.name} ({self.status})"
+
+    def detect_speakers(self) -> list[str]:
+        """Speaker labels found in this job's raw, for the "who is the máster" picker.
+        Empty if there's no raw yet or the job wasn't diarized."""
+        if not self.raw_path:
+            return []
+        from core.summary import available_speakers
+
+        try:
+            raw_text = Path(self.raw_path).read_text(encoding="utf-8")
+        except OSError:
+            return []
+        return available_speakers(raw_text)
+
+    def append_summary_log(self, message: str) -> None:
+        """Appends one phase-progress line and persists it immediately — the summary
+        generation runs on a background thread, so each line needs to land in the database
+        as it happens for a polling page reload to see it."""
+        timestamp = timezone.now().strftime("%H:%M:%S")
+        self.summary_log = f"{self.summary_log}[{timestamp}] {message}\n"
+        self.save(update_fields=["summary_log", "updated_at"])
+
+    def discard_summary(self) -> None:
+        """Forgets this job's generated summary so the "generar" form reappears — Tema #7
+        ronda 4. Never deletes the Partida note file on disk: only the reference in the job
+        is cleared, matching "nunca borra contenido real" (see the ronda-3 incident that
+        this rule exists to prevent). The orphaned note, if any, is left for a human to deal
+        with; the next generation gets a fresh, higher numero_de_sesion."""
+        self.master_speaker = ""
+        self.partida_path = ""
+        self.summary_input_tokens = None
+        self.summary_output_tokens = None
+        self.summary_cost_usd = None
+        self.summary_status = self.SUMMARY_NOT_STARTED
+        self.summary_log = ""
+        self.summary_live_preview = ""
+        self.summary_error_message = ""
+        self.save(
+            update_fields=[
+                "master_speaker",
+                "partida_path",
+                "summary_input_tokens",
+                "summary_output_tokens",
+                "summary_cost_usd",
+                "summary_status",
+                "summary_log",
+                "summary_live_preview",
+                "summary_error_message",
+                "updated_at",
+            ]
+        )
 
 
 class UploadedAudio(models.Model):

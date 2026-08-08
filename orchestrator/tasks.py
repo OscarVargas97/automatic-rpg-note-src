@@ -1,11 +1,18 @@
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from huey.contrib.djhuey import db_task
 
+from core.summary import chunk_transcript, filter_by_speaker, stream_summary
 from core.transcription import get_audio_duration, load_model
 
 from .models import TranscriptionJob
+from .partida import write_partida_note
+
+# How often summary_live_preview gets persisted while streaming — a save on every single
+# token would hammer SQLite for no visible benefit given the UI polls every 3s anyway.
+LIVE_PREVIEW_SAVE_INTERVAL_SECONDS = 1.0
 
 
 @db_task()
@@ -91,3 +98,116 @@ def transcribe_job(job_id: int) -> None:
         job.status = TranscriptionJob.ERROR
         job.error_message = str(exc)
         job.save(update_fields=["status", "error_message", "updated_at"])
+
+
+@db_task()
+def run_generate_summary(job_id: int, master_speaker: str) -> None:
+    """Generates a job's session summary (Tema #7). Huey task, same pattern as
+    transcribe_job — the app starts Huey's own consumer automatically
+    (orchestrator/apps.py), so this doesn't need a separate `make huey` command, while still
+    keeping the job in a durable, separate-from-the-request queue (a click shouldn't require
+    a manually-started process, but the "generating" state surviving a page reload — or the
+    request itself never finishing — is worth the queue). See decision log 2026-08-08 in
+    docs/meta/contexto-para-ia.md.
+
+    The (filtered) transcript is split into chunks (core.summary.chunk_transcript) and
+    recapped chunk by chunk, each an independent stream_summary() call — a single call over
+    a long transcript was skipping minor mentions (guild names, incidental remarks) despite
+    instructions not to; smaller spans read more completely, at the cost of each chunk's
+    recap not being aware of the others. Streams from core.summary.stream_summary() and
+    keeps job.summary_live_preview updated with "Pensando…" (Claude Code doesn't expose the
+    actual thinking text, only an estimated token count) and then the recap text as it's
+    written, throttled to avoid saving on every single token.
+    """
+    job = TranscriptionJob.objects.select_related("project").get(pk=job_id)
+    try:
+        job.append_summary_log(
+            f"Filtrando transcripción de {master_speaker or 'todos los hablantes (sin distinguir)'}…"
+        )
+        raw_text = Path(job.raw_path).read_text(encoding="utf-8")
+        transcript = filter_by_speaker(raw_text, master_speaker) if master_speaker else raw_text
+        if not transcript.strip():
+            raise ValueError("No hay contenido de ese hablante en la transcripción.")
+
+        chunks = chunk_transcript(transcript)
+        texts: list[str] = []
+        input_tokens_total = 0
+        output_tokens_total = 0
+        cost_usd_total = 0.0
+        any_tokens = any_cost = False
+
+        for i, chunk in enumerate(chunks, start=1):
+            part_label = f" (parte {i}/{len(chunks)})" if len(chunks) > 1 else ""
+            job.append_summary_log(f"Generando recopilado con Claude Code{part_label}…")
+
+            result = None
+            text_so_far = ""
+            last_saved = 0.0
+            for event in stream_summary(chunk, is_partial=len(chunks) > 1):
+                if event.kind == "thinking":
+                    preview = f"Pensando… (~{event.thinking_tokens} tokens)"
+                elif event.kind == "text_delta":
+                    text_so_far += event.text
+                    preview = text_so_far
+                elif event.kind == "result":
+                    result = event.result
+                    continue
+                else:
+                    continue
+
+                job.summary_live_preview = f"[Parte {i}/{len(chunks)}]\n{preview}" if len(chunks) > 1 else preview
+                now = time.monotonic()
+                if now - last_saved >= LIVE_PREVIEW_SAVE_INTERVAL_SECONDS:
+                    job.save(update_fields=["summary_live_preview", "updated_at"])
+                    last_saved = now
+
+            if result is None:
+                raise RuntimeError(f"Claude Code no devolvió un resultado final (parte {i}/{len(chunks)}).")
+
+            texts.append(result.text)
+            if result.input_tokens is not None:
+                input_tokens_total += result.input_tokens
+                any_tokens = True
+            if result.output_tokens is not None:
+                output_tokens_total += result.output_tokens
+                any_tokens = True
+            if result.cost_usd is not None:
+                cost_usd_total += result.cost_usd
+                any_cost = True
+
+        job.append_summary_log("Guardando en la nota de Partida…")
+        partida_path = write_partida_note(job.project, job, "\n\n".join(texts))
+
+        job.master_speaker = master_speaker
+        job.partida_path = str(partida_path)
+        job.summary_input_tokens = input_tokens_total if any_tokens else None
+        job.summary_output_tokens = output_tokens_total if any_tokens else None
+        job.summary_cost_usd = cost_usd_total if any_cost else None
+        job.summary_status = TranscriptionJob.SUMMARY_DONE
+        job.summary_live_preview = ""
+        job.append_summary_log(f"Listo — resumen guardado en {partida_path}.")
+        job.save(
+            update_fields=[
+                "master_speaker",
+                "partida_path",
+                "summary_input_tokens",
+                "summary_output_tokens",
+                "summary_cost_usd",
+                "summary_status",
+                "summary_live_preview",
+                "updated_at",
+            ]
+        )
+    except Exception as exc:
+        job.summary_status = TranscriptionJob.SUMMARY_ERROR
+        job.summary_error_message = str(exc)
+        job.summary_live_preview = ""
+        job.append_summary_log(f"Error: {exc}")
+        job.save(
+            update_fields=[
+                "summary_status",
+                "summary_error_message",
+                "summary_live_preview",
+                "updated_at",
+            ]
+        )

@@ -1,6 +1,6 @@
 <div id="job-{{ job.id }}"
      class="border border-border bg-card rounded-lg p-3 flex items-center justify-between gap-4"
-     {% if job.status == "pending" or job.status == "in_progress" %}
+     {% if job.status == "pending" or job.status == "in_progress" or job.summary_status == "in_progress" %}
        hx-get="{% url 'orchestrator:job_status' job.id %}"
        hx-trigger="every 3s"
        hx-swap="outerHTML"
@@ -18,6 +18,66 @@
     {% endif %}
     {% if job.status == "done" %}
       <p class="text-xs text-muted mt-1 break-all">{{ job.raw_path }}</p>
+      {% if job.partida_path %}
+        <p class="text-xs text-muted mt-1 break-all">Resumen de partida: {{ job.partida_path }}</p>
+        {% if job.summary_input_tokens or job.summary_output_tokens %}
+          <p class="text-xs text-muted mt-1">
+            Tokens: {{ job.summary_input_tokens|default:"?" }} entrada /
+            {{ job.summary_output_tokens|default:"?" }} salida
+            {% if job.summary_cost_usd %}
+              · costo estimado ${{ job.summary_cost_usd|floatformat:4 }}
+            {% endif %}
+          </p>
+        {% endif %}
+        <form hx-post="{% url 'orchestrator:job_discard_summary' job.id %}"
+              hx-target="#job-{{ job.id }}" hx-swap="outerHTML"
+              hx-confirm="¿Descartar este resumen? La nota de Partida ya escrita no se borra, pero el trabajo deja de estar asociado a ella y vas a poder generar una nueva."
+              class="mt-2">
+          {% csrf_token %}
+          <button type="submit" class="text-xs text-muted underline">
+            Descartar y volver a generar
+          </button>
+        </form>
+      {% elif job.summary_status == "in_progress" %}
+        <p class="text-xs text-muted mt-2">Generando resumen de partida…</p>
+        {% if job.summary_live_preview %}
+          <details open class="mt-1">
+            <summary class="text-xs text-muted cursor-pointer">Ver qué está haciendo Claude Code</summary>
+            <pre class="text-xs text-muted mt-1 bg-background border border-border rounded-lg p-2 whitespace-pre-wrap break-all max-h-64 overflow-y-auto">{{ job.summary_live_preview }}</pre>
+          </details>
+        {% endif %}
+        <details class="mt-1">
+          <summary class="text-xs text-muted cursor-pointer">Ver log de fases</summary>
+          <pre class="text-xs text-muted mt-1 bg-background border border-border rounded-lg p-2 whitespace-pre-wrap break-all">{% if job.summary_log %}{{ job.summary_log }}{% else %}Todavía no hay actividad registrada.{% endif %}</pre>
+        </details>
+      {% else %}
+        <form hx-post="{% url 'orchestrator:job_generate_summary' job.id %}"
+              hx-target="#job-{{ job.id }}" hx-swap="outerHTML"
+              hx-disabled-elt="find button, find select"
+              class="mt-2 flex items-center gap-2">
+          {% csrf_token %}
+          <select name="master_speaker"
+                  class="text-xs rounded-lg border border-border bg-background px-2 py-1">
+            {% for speaker in job.detect_speakers %}
+              <option value="{{ speaker }}">{{ speaker }} (máster)</option>
+            {% endfor %}
+            <option value="">Sin distinguir hablantes</option>
+          </select>
+          <button type="submit"
+                  class="text-xs rounded-lg bg-primary text-primary-foreground px-3 py-1.5 font-medium disabled:opacity-50">
+            Generar resumen de partida
+          </button>
+        </form>
+        {% if job.summary_status == "error" %}
+          <p class="text-xs text-red-400 mt-1">{{ job.summary_error_message }}</p>
+          {% if job.summary_log %}
+            <details open class="mt-1">
+              <summary class="text-xs text-muted cursor-pointer">Ver qué pasó</summary>
+              <pre class="text-xs text-muted mt-1 bg-background border border-border rounded-lg p-2 whitespace-pre-wrap break-all">{{ job.summary_log }}</pre>
+            </details>
+          {% endif %}
+        {% endif %}
+      {% endif %}
     {% endif %}
     {% if job.status == "error" %}
       <p class="text-xs text-red-400 mt-1">{{ job.error_message }}</p>
