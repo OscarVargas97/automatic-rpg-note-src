@@ -1,6 +1,6 @@
 <div id="job-{{ job.id }}"
      class="border border-border bg-card rounded-lg p-3 flex items-center justify-between gap-4"
-     {% if job.status == "pending" or job.status == "in_progress" or job.summary_status == "in_progress" %}
+     {% if job.status == "pending" or job.status == "in_progress" or job.summary_status == "in_progress" or job.entities_status == "in_progress" %}
        hx-get="{% url 'orchestrator:job_status' job.id %}"
        hx-trigger="every 3s"
        hx-swap="outerHTML"
@@ -15,6 +15,15 @@
         </div>
         <span class="text-xs text-muted">{{ job.progress|floatformat:0 }}%</span>
       </div>
+      <form hx-post="{% url 'orchestrator:job_mark_failed' job.id %}"
+            hx-target="#job-{{ job.id }}" hx-swap="outerHTML"
+            hx-confirm="¿Marcar este trabajo como fallido? Usalo solo si quedó colgado sin avanzar — vas a poder reintentarlo después."
+            class="mt-2">
+        {% csrf_token %}
+        <button type="submit" class="text-xs text-muted underline">
+          Marcar como fallido
+        </button>
+      </form>
     {% endif %}
     {% if job.status == "done" %}
       <p class="text-xs text-muted mt-1 break-all">{{ job.raw_path }}</p>
@@ -38,6 +47,38 @@
             Descartar y volver a generar
           </button>
         </form>
+        {% if job.entities_status == "in_progress" %}
+          <p class="text-xs text-muted mt-2">Procesando entidades…</p>
+          <details class="mt-1">
+            <summary class="text-xs text-muted cursor-pointer">Ver log de fases</summary>
+            <pre class="text-xs text-muted mt-1 bg-background border border-border rounded-lg p-2 whitespace-pre-wrap break-all">{% if job.entities_log %}{{ job.entities_log }}{% else %}Todavía no hay actividad registrada.{% endif %}</pre>
+          </details>
+        {% elif job.entities_status == "done" %}
+          <p class="text-xs text-muted mt-2">Entidades procesadas.</p>
+          <details class="mt-1">
+            <summary class="text-xs text-muted cursor-pointer">Ver qué se hizo</summary>
+            <pre class="text-xs text-muted mt-1 bg-background border border-border rounded-lg p-2 whitespace-pre-wrap break-all">{{ job.entities_log }}</pre>
+          </details>
+        {% else %}
+          <form hx-post="{% url 'orchestrator:job_process_entities' job.id %}"
+                hx-target="#job-{{ job.id }}" hx-swap="outerHTML"
+                class="mt-2">
+            {% csrf_token %}
+            <button type="submit"
+                    class="text-xs rounded-lg bg-primary text-primary-foreground px-3 py-1.5 font-medium">
+              Procesar entidades
+            </button>
+          </form>
+          {% if job.entities_status == "error" %}
+            <p class="text-xs text-red-400 mt-1">{{ job.entities_error_message }}</p>
+            {% if job.entities_log %}
+              <details open class="mt-1">
+                <summary class="text-xs text-muted cursor-pointer">Ver qué pasó</summary>
+                <pre class="text-xs text-muted mt-1 bg-background border border-border rounded-lg p-2 whitespace-pre-wrap break-all">{{ job.entities_log }}</pre>
+              </details>
+            {% endif %}
+          {% endif %}
+        {% endif %}
       {% elif job.summary_status == "in_progress" %}
         <p class="text-xs text-muted mt-2">Generando resumen de partida…</p>
         {% if job.summary_live_preview %}
@@ -81,6 +122,15 @@
     {% endif %}
     {% if job.status == "error" %}
       <p class="text-xs text-red-400 mt-1">{{ job.error_message }}</p>
+      <form hx-post="{% url 'orchestrator:job_retry' job.id %}"
+            hx-target="#job-{{ job.id }}" hx-swap="outerHTML"
+            class="mt-2">
+        {% csrf_token %}
+        <button type="submit"
+                class="text-xs rounded-lg bg-primary text-primary-foreground px-3 py-1.5 font-medium">
+          Reintentar transcripción
+        </button>
+      </form>
     {% endif %}
   </div>
   <span class="shrink-0 text-xs px-2 py-1 rounded-full border border-border text-muted">

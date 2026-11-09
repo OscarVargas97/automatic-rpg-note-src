@@ -12,7 +12,7 @@ from .models import (
     normalize_windows_path,
     vault_exists,
 )
-from .tasks import run_generate_summary, transcribe_job
+from .tasks import process_entities, run_generate_summary, transcribe_job
 
 
 def _default_vault_base() -> Path:
@@ -243,6 +243,38 @@ def job_generate_summary(request, job_id):
     return render(request, "orchestrator/_job_row.html", {"job": job})
 
 
+def job_retry(request, job_id):
+    """Re-queues a failed transcription job from scratch (Tema #8), reusing the audios
+    already uploaded — no need to re-upload or touch the database by hand. Only allowed
+    while the job is in error state; a job stuck in_progress without advancing needs
+    job_mark_failed first to get there."""
+    job = get_object_or_404(TranscriptionJob, pk=job_id)
+    if request.method != "POST":
+        return HttpResponseBadRequest("Método no permitido")
+    if job.status != TranscriptionJob.ERROR:
+        return HttpResponseBadRequest("Solo se puede reintentar un trabajo en estado Error.")
+
+    job.retry()
+    transcribe_job(job.pk)
+
+    return render(request, "orchestrator/_job_row.html", {"job": job})
+
+
+def job_mark_failed(request, job_id):
+    """Manually marks a stuck in_progress job as failed (Tema #8), so the retry button
+    (job_retry) appears — the only way to distinguish "colgado" from "simplemente lento" is
+    the user's own judgment; see the decision log for why there's no automatic threshold."""
+    job = get_object_or_404(TranscriptionJob, pk=job_id)
+    if request.method != "POST":
+        return HttpResponseBadRequest("Método no permitido")
+    if job.status != TranscriptionJob.IN_PROGRESS:
+        return HttpResponseBadRequest("Solo se puede marcar como fallido un trabajo en curso.")
+
+    job.mark_as_failed("Marcado como fallido manualmente desde la interfaz.")
+
+    return render(request, "orchestrator/_job_row.html", {"job": job})
+
+
 def job_discard_summary(request, job_id):
     """Forgets a job's generated (or errored) summary so it can be generated again — Tema
     #7. Not allowed mid-generation: there's a Huey task running for this job, and nothing
@@ -253,7 +285,43 @@ def job_discard_summary(request, job_id):
         return HttpResponseBadRequest("Método no permitido")
     if job.summary_status == TranscriptionJob.SUMMARY_IN_PROGRESS:
         return HttpResponseBadRequest("No se puede descartar mientras se está generando.")
+    if job.entities_status == TranscriptionJob.ENTITIES_IN_PROGRESS:
+        return HttpResponseBadRequest("No se puede descartar mientras se procesan sus entidades.")
 
     job.discard_summary()
+
+    return render(request, "orchestrator/_job_row.html", {"job": job})
+
+
+def job_process_entities(request, job_id):
+    """Kicks off Tema #9's entity classification/routing over a job's already-generated
+    Partida summary — same Huey-task pattern as job_generate_summary (a click enqueues
+    process_entities instead of running it in the request). Once entities_status leaves
+    "not_started"/"error" this can't be triggered again for the same job: reprocessing would
+    duplicate historial lines and re-merge the same list fields, since nothing here is aware
+    of what an earlier run already wrote for this same job."""
+    job = get_object_or_404(TranscriptionJob, pk=job_id)
+    if request.method != "POST":
+        return HttpResponseBadRequest("Método no permitido")
+    if not job.partida_path:
+        return HttpResponseBadRequest(
+            "Este trabajo todavía no tiene un resumen de partida generado."
+        )
+    if job.entities_status in (
+        TranscriptionJob.ENTITIES_IN_PROGRESS,
+        TranscriptionJob.ENTITIES_DONE,
+    ):
+        return HttpResponseBadRequest(
+            "Las entidades de este trabajo ya se están procesando o ya se procesaron."
+        )
+
+    job.entities_status = TranscriptionJob.ENTITIES_IN_PROGRESS
+    job.entities_log = ""
+    job.entities_error_message = ""
+    job.save(
+        update_fields=["entities_status", "entities_log", "entities_error_message", "updated_at"]
+    )
+
+    process_entities(job.pk)
 
     return render(request, "orchestrator/_job_row.html", {"job": job})

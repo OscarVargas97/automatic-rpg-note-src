@@ -1,8 +1,9 @@
 import json
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
 
+from core.ingestion import run_ingestion
 from core.summary import (
     PARTIAL_CHUNK_NOTE,
     available_speakers,
@@ -189,3 +190,111 @@ class StreamSummaryTests(TestCase):
         command = mock_popen.call_args.args[0]
         system_prompt = command[command.index("--system-prompt") + 1]
         self.assertNotIn(PARTIAL_CHUNK_NOTE, system_prompt)
+
+
+EMPTY_CATALOG = {
+    "personajes": [],
+    "lugares": [],
+    "facciones": [],
+    "objetos": [],
+    "hilos-narrativos": [],
+}
+
+
+def _envelope(result_payload, usage=None, is_error=False, cost=0.002):
+    return json.dumps(
+        {
+            "is_error": is_error,
+            "result": json.dumps(result_payload) if not is_error else result_payload,
+            "usage": usage
+            or {"input_tokens": 2, "cache_creation_input_tokens": 500, "output_tokens": 80},
+            "total_cost_usd": cost,
+        }
+    )
+
+
+class RunIngestionTests(TestCase):
+    """core.ingestion.run_ingestion — Tema #9. Uses `claude -p --output-format json`
+    (non-streaming, unlike core.summary.stream_summary): the output is one structured JSON
+    object, not prose worth showing live, so subprocess.run is mocked directly rather than
+    the _FakeProc/Popen shape StreamSummaryTests uses."""
+
+    @patch("core.ingestion.subprocess.run")
+    def test_parses_entities_and_ambiguous_mentions(self, mock_run):
+        payload = {
+            "entidades": [
+                {
+                    "key": "personajes",
+                    "nombre": "Kael Vantor",
+                    "campos": {"tipo": "PJ", "estado": "Vivo", "relacion_con_grupo": "Aliado"},
+                    "linea_historial": "Llegó a la ciudad y se unió al grupo.",
+                    "descripcion": "Un guerrero forastero (ficticio, de ejemplo).",
+                }
+            ],
+            "ambiguas": ["un guardia sin nombre"],
+        }
+        mock_run.return_value = MagicMock(returncode=0, stdout=_envelope(payload), stderr="")
+
+        result = run_ingestion("texto de prueba", EMPTY_CATALOG)
+
+        self.assertEqual(len(result.entities), 1)
+        entity = result.entities[0]
+        self.assertEqual(entity.key, "personajes")
+        self.assertEqual(entity.nombre, "Kael Vantor")
+        self.assertEqual(entity.campos["estado"], "Vivo")
+        self.assertEqual(result.ambiguous, ["un guardia sin nombre"])
+        # Same input-token correction as core.summary: sum the three usage fields.
+        self.assertEqual(result.input_tokens, 2 + 500)
+        self.assertEqual(result.output_tokens, 80)
+        self.assertEqual(result.cost_usd, 0.002)
+
+    @patch("core.ingestion.subprocess.run")
+    def test_drops_entities_missing_a_recognized_key_or_name(self, mock_run):
+        payload = {
+            "entidades": [
+                {"key": "no-es-una-key-valida", "nombre": "X", "campos": {}},
+                {"key": "personajes", "nombre": "", "campos": {}},
+                {"key": "lugares", "nombre": "Ciudad de Test", "campos": {}},
+            ],
+            "ambiguas": [],
+        }
+        mock_run.return_value = MagicMock(returncode=0, stdout=_envelope(payload), stderr="")
+
+        result = run_ingestion("texto de prueba", EMPTY_CATALOG)
+
+        self.assertEqual([e.nombre for e in result.entities], ["Ciudad de Test"])
+
+    @patch("core.ingestion.subprocess.run")
+    def test_raises_on_error_envelope(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0, stdout=_envelope("algo falló", is_error=True), stderr=""
+        )
+        with self.assertRaises(RuntimeError):
+            run_ingestion("texto de prueba", EMPTY_CATALOG)
+
+    @patch("core.ingestion.subprocess.run")
+    def test_raises_on_nonzero_exit_code(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="boom")
+        with self.assertRaises(RuntimeError):
+            run_ingestion("texto de prueba", EMPTY_CATALOG)
+
+    @patch("core.ingestion.subprocess.run")
+    def test_raises_when_result_field_is_not_valid_json(self, mock_run):
+        envelope = json.dumps({"is_error": False, "result": "esto no es JSON", "usage": {}})
+        mock_run.return_value = MagicMock(returncode=0, stdout=envelope, stderr="")
+        with self.assertRaises(RuntimeError):
+            run_ingestion("texto de prueba", EMPTY_CATALOG)
+
+    @patch("core.ingestion.subprocess.run")
+    def test_existing_catalog_is_included_in_the_prompt(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=_envelope({"entidades": [], "ambiguas": []}),
+            stderr="",
+        )
+        catalog = {**EMPTY_CATALOG, "personajes": ["Kael Vantor"]}
+        run_ingestion("texto de prueba", catalog)
+
+        command = mock_run.call_args.args[0]
+        system_prompt = command[command.index("--system-prompt") + 1]
+        self.assertIn("Kael Vantor", system_prompt)

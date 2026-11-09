@@ -42,8 +42,20 @@ def start_huey_consumer() -> None:
     from huey.consumer import Consumer
     from huey.contrib.djhuey import HUEY
 
+    class ThreadSafeConsumer(Consumer):
+        """`Consumer._set_signal_handlers()` calls `signal.signal()`, which only works in the
+        main thread of the main interpreter — but this consumer intentionally runs on a
+        background thread (see `start_huey_consumer` docstring), so the default behavior
+        would crash the thread before its run loop starts. Skip it: signal-based shutdown
+        isn't meaningful here anyway, since Django's own process signal handling is separate.
+        """
+
+        def _set_signal_handlers(self):
+            if threading.current_thread() is threading.main_thread():
+                super()._set_signal_handlers()
+
     threading.Thread(
-        target=lambda: Consumer(HUEY, workers=1).run(),
+        target=lambda: ThreadSafeConsumer(HUEY, workers=1).run(),
         daemon=True,
         name="huey-consumer",
     ).start()

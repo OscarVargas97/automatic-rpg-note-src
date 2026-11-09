@@ -4,11 +4,13 @@ from unittest.mock import patch
 
 from django.test import Client, TestCase
 
+from core.ingestion import IngestionEntity
 from core.summary import SummaryEvent, SummaryResult
 
+from .entities import apply_entity_action
 from .models import CampaignProject, TranscriptionJob
-from .partida import write_partida_note
-from .tasks import run_generate_summary
+from .partida import read_resumen_section, update_partida_entities, write_partida_note
+from .tasks import process_entities, run_generate_summary
 
 RAW_TEXT = (
     "## audio1.wav\n"
@@ -82,6 +84,85 @@ class GenerateSummaryViewTests(TestCase):
         self.job.save(update_fields=["status"])
         response = self.client.post(f"/jobs/{self.job.pk}/generate-summary/", {"master_speaker": ""})
         self.assertEqual(response.status_code, 400)
+
+
+class RetryJobViewTests(TestCase):
+    """Tema #8: reintentar un trabajo en error, reusando los audios ya subidos."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        vault_path = str(Path(self.tmp.name) / "vault")
+        self.project = CampaignProject.objects.create(name="Mesa de prueba", vault_path=vault_path)
+
+        raws_dir = Path(vault_path) / "raws"
+        raws_dir.mkdir(parents=True, exist_ok=True)
+        self.partial_raw = raws_dir / "partial.md"
+        self.partial_raw.write_text("## audio1.wav\n[0.00 - 1.00] texto a medias", encoding="utf-8")
+
+        self.job = TranscriptionJob.objects.create(
+            project=self.project,
+            status=TranscriptionJob.ERROR,
+            progress=42.0,
+            error_message="El modelo no pudo leer el audio.",
+            raw_path=str(self.partial_raw),
+        )
+        self.client = Client()
+
+    @patch("orchestrator.views.transcribe_job")
+    def test_resets_fields_deletes_partial_raw_and_requeues(self, mock_transcribe):
+        response = self.client.post(f"/jobs/{self.job.pk}/retry/")
+        self.assertEqual(response.status_code, 200)
+        mock_transcribe.assert_called_once_with(self.job.pk)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, TranscriptionJob.PENDING)
+        self.assertEqual(self.job.progress, 0.0)
+        self.assertEqual(self.job.error_message, "")
+        self.assertEqual(self.job.raw_path, "")
+        self.assertFalse(self.partial_raw.exists())
+
+    @patch("orchestrator.views.transcribe_job")
+    def test_rejects_when_not_in_error_state(self, mock_transcribe):
+        self.job.status = TranscriptionJob.DONE
+        self.job.save(update_fields=["status"])
+
+        response = self.client.post(f"/jobs/{self.job.pk}/retry/")
+        self.assertEqual(response.status_code, 400)
+        mock_transcribe.assert_not_called()
+
+
+class MarkFailedViewTests(TestCase):
+    """Tema #8: escape manual para un trabajo colgado en in_progress."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project = CampaignProject.objects.create(
+            name="Mesa de prueba", vault_path=str(Path(self.tmp.name) / "vault")
+        )
+        self.job = TranscriptionJob.objects.create(
+            project=self.project, status=TranscriptionJob.IN_PROGRESS, progress=17.0
+        )
+        self.client = Client()
+
+    def test_marks_as_failed_and_shows_retry_button(self):
+        response = self.client.post(f"/jobs/{self.job.pk}/mark-failed/")
+        self.assertEqual(response.status_code, 200)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, TranscriptionJob.ERROR)
+        self.assertTrue(self.job.error_message)
+        self.assertContains(response, "Reintentar transcripción")
+
+    def test_rejects_when_not_in_progress(self):
+        self.job.status = TranscriptionJob.DONE
+        self.job.save(update_fields=["status"])
+
+        response = self.client.post(f"/jobs/{self.job.pk}/mark-failed/")
+        self.assertEqual(response.status_code, 400)
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, TranscriptionJob.DONE)
 
 
 class DiscardSummaryViewTests(TestCase):
@@ -334,3 +415,261 @@ class DetectSpeakersTests(TestCase):
             project = CampaignProject.objects.create(name="Mesa", vault_path=tmp)
             job = TranscriptionJob.objects.create(project=project, status=TranscriptionJob.PENDING)
             self.assertEqual(job.detect_speakers(), [])
+
+
+class ApplyEntityActionTests(TestCase):
+    """orchestrator.entities.apply_entity_action — Tema #9. Pure filesystem logic, no DB
+    involved, but kept in this TestCase for consistency with the rest of the suite."""
+
+    def test_creates_a_new_note_with_the_type_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            action = IngestionEntity(
+                key="personajes",
+                nombre="Kael Vantor",
+                campos={
+                    "tipo": "PJ",
+                    "estado": "Vivo",
+                    "relacion_con_grupo": "Aliado",
+                    "facciones": ["Gremio de Herreros"],
+                },
+                linea_historial="Se unió al grupo (ficticio, de ejemplo).",
+                descripcion="Un guerrero forastero (ficticio, de ejemplo).",
+            )
+            path, created = apply_entity_action(tmp, action, "[[Partida 1]]")
+
+            self.assertTrue(created)
+            self.assertEqual(path, Path(tmp) / "campaña" / "personajes" / "Kael Vantor.md")
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('estado: "Vivo"', text)
+            self.assertIn('facciones: ["[[Gremio de Herreros]]"]', text)
+            self.assertIn('partida_de_origen: "[[Partida 1]]"', text)
+            self.assertIn('ultima_mencion: "[[Partida 1]]"', text)
+            self.assertIn("Un guerrero forastero", text)
+            self.assertIn("## Historial en partidas\n- [[Partida 1]]: Se unió al grupo", text)
+
+    def test_updating_merges_lists_skips_null_fields_and_never_touches_the_description(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = IngestionEntity(
+                key="personajes",
+                nombre="Kael Vantor",
+                campos={"tipo": "PJ", "estado": "Vivo", "facciones": ["Gremio de Herreros"]},
+                linea_historial="Llegó a la ciudad (ficticio).",
+                descripcion="Descripción original (ficticio, de ejemplo).",
+            )
+            path, _ = apply_entity_action(tmp, first, "[[Partida 1]]")
+
+            second = IngestionEntity(
+                key="personajes",
+                # None ("sin cambios") for tipo, a real change for estado, a second faction
+                # to merge in rather than replace.
+                nombre="Kael Vantor",
+                campos={
+                    "tipo": None,
+                    "estado": "Muerto",
+                    "relacion_con_grupo": None,
+                    "facciones": ["Orden del Alba"],
+                },
+                linea_historial="Murió defendiendo la puerta (ficticio).",
+                descripcion="esto no debería aparecer en la nota actualizada",
+            )
+            path2, created2 = apply_entity_action(tmp, second, "[[Partida 2]]")
+
+            self.assertFalse(created2)
+            self.assertEqual(path, path2)
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('tipo: "PJ"', text)  # unchanged (null in the update)
+            self.assertIn('estado: "Muerto"', text)  # real change applied
+            self.assertIn(
+                'facciones: ["[[Gremio de Herreros]]", "[[Orden del Alba]]"]', text
+            )  # union, not replace
+            self.assertIn('ultima_mencion: "[[Partida 2]]"', text)
+            self.assertIn('partida_de_origen: "[[Partida 1]]"', text)  # never changes
+            self.assertIn("Descripción original", text)
+            self.assertNotIn("esto no debería aparecer", text)
+            self.assertIn("- [[Partida 1]]: Llegó a la ciudad", text)  # first line kept
+            self.assertIn("- [[Partida 2]]: Murió defendiendo la puerta", text)  # appended
+
+    def test_wikilink_scalar_field_written_and_preserved_when_null_on_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = IngestionEntity(
+                key="objetos",
+                nombre="Espada de Prueba",
+                campos={"tipo": "Arma", "poseedor_actual": "Kael Vantor"},
+                linea_historial="Encontrada en la cripta (ficticio).",
+                descripcion="Un arma ficticia de ejemplo.",
+            )
+            path, _ = apply_entity_action(tmp, first, "[[Partida 1]]")
+            self.assertIn('poseedor_actual: "[[Kael Vantor]]"', path.read_text(encoding="utf-8"))
+
+            second = IngestionEntity(
+                key="objetos",
+                nombre="Espada de Prueba",
+                campos={"tipo": None, "poseedor_actual": None},
+                linea_historial="Sigue en poder del grupo (ficticio).",
+            )
+            apply_entity_action(tmp, second, "[[Partida 2]]")
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('poseedor_actual: "[[Kael Vantor]]"', text)  # preserved, not blanked
+
+
+class PartidaEntitySectionsTests(TestCase):
+    def _write_partida(self, tmp):
+        project = CampaignProject.objects.create(name="Mesa de prueba", vault_path=tmp)
+        job = TranscriptionJob.objects.create(project=project, status=TranscriptionJob.DONE)
+        return write_partida_note(project, job, "Kael Vantor llegó a la ciudad ficticia.")
+
+    def test_read_resumen_section_extracts_only_that_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_partida(tmp)
+            self.assertEqual(
+                read_resumen_section(path), "Kael Vantor llegó a la ciudad ficticia."
+            )
+
+    def test_update_partida_entities_groups_by_key_and_skips_empty_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_partida(tmp)
+            update_partida_entities(
+                path,
+                created=[("personajes", "Kael Vantor"), ("facciones", "Gremio de Herreros")],
+                updated=[("lugares", "Ciudad de Test")],
+            )
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(
+                "## Entidades nuevas\n### Personajes\n- [[Kael Vantor]]\n\n"
+                "### Facciones\n- [[Gremio de Herreros]]",
+                text,
+            )
+            self.assertIn(
+                "## Entidades actualizadas\n### Lugares\n- [[Ciudad de Test]]", text
+            )
+            # A group with nothing to report (e.g. Objetos) never appears.
+            self.assertNotIn("### Objetos", text)
+
+
+class JobProcessEntitiesViewTests(TestCase):
+    """The view only validates and kicks off the Huey task — process_entities is mocked
+    here, same pattern as GenerateSummaryViewTests."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project = CampaignProject.objects.create(
+            name="Mesa de prueba", vault_path=str(Path(self.tmp.name) / "vault")
+        )
+        self.job = TranscriptionJob.objects.create(
+            project=self.project,
+            status=TranscriptionJob.DONE,
+            summary_status=TranscriptionJob.SUMMARY_DONE,
+            partida_path="/some/Partida 1.md",
+        )
+        self.client = Client()
+
+    @patch("orchestrator.views.process_entities")
+    def test_kicks_off_the_task_and_marks_in_progress(self, mock_process):
+        response = self.client.post(f"/jobs/{self.job.pk}/process-entities/")
+        self.assertEqual(response.status_code, 200)
+        mock_process.assert_called_once_with(self.job.pk)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.entities_status, TranscriptionJob.ENTITIES_IN_PROGRESS)
+        self.assertContains(response, "Procesando entidades")
+
+    @patch("orchestrator.views.process_entities")
+    def test_rejects_without_a_partida(self, mock_process):
+        self.job.partida_path = ""
+        self.job.save(update_fields=["partida_path"])
+        response = self.client.post(f"/jobs/{self.job.pk}/process-entities/")
+        self.assertEqual(response.status_code, 400)
+        mock_process.assert_not_called()
+
+    @patch("orchestrator.views.process_entities")
+    def test_rejects_while_in_progress(self, mock_process):
+        self.job.entities_status = TranscriptionJob.ENTITIES_IN_PROGRESS
+        self.job.save(update_fields=["entities_status"])
+        response = self.client.post(f"/jobs/{self.job.pk}/process-entities/")
+        self.assertEqual(response.status_code, 400)
+        mock_process.assert_not_called()
+
+    @patch("orchestrator.views.process_entities")
+    def test_rejects_once_already_done(self, mock_process):
+        self.job.entities_status = TranscriptionJob.ENTITIES_DONE
+        self.job.save(update_fields=["entities_status"])
+        response = self.client.post(f"/jobs/{self.job.pk}/process-entities/")
+        self.assertEqual(response.status_code, 400)
+        mock_process.assert_not_called()
+
+
+class ProcessEntitiesTaskTests(TestCase):
+    """process_entities is a Huey task (like run_generate_summary) — run synchronously here
+    with .call_local(), bypassing the queue. core.ingestion.run_ingestion is mocked so no
+    real `claude -p` call happens."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.vault_path = str(Path(self.tmp.name) / "vault")
+        self.project = CampaignProject.objects.create(
+            name="Mesa de prueba", vault_path=self.vault_path
+        )
+        self.job = TranscriptionJob.objects.create(
+            project=self.project, status=TranscriptionJob.DONE
+        )
+        self.partida_path = write_partida_note(
+            self.project, self.job, "Kael Vantor llegó a la ciudad ficticia."
+        )
+        self.job.partida_path = str(self.partida_path)
+        self.job.entities_status = TranscriptionJob.ENTITIES_IN_PROGRESS
+        self.job.save(update_fields=["partida_path", "entities_status"])
+
+    @patch("orchestrator.tasks.run_ingestion")
+    def test_creates_entities_and_fills_partida_sections(self, mock_run_ingestion):
+        from core.ingestion import IngestionResult
+
+        mock_run_ingestion.return_value = IngestionResult(
+            entities=[
+                IngestionEntity(
+                    key="personajes",
+                    nombre="Kael Vantor",
+                    campos={"tipo": "PJ", "estado": "Vivo"},
+                    linea_historial="Llegó a la ciudad (ficticio).",
+                    descripcion="Un guerrero ficticio de ejemplo.",
+                )
+            ],
+            ambiguous=["un guardia sin nombre"],
+            input_tokens=500,
+            output_tokens=80,
+            cost_usd=0.002,
+        )
+
+        process_entities.call_local(self.job.pk)
+
+        transcript_passed = mock_run_ingestion.call_args.args[0]
+        self.assertEqual(transcript_passed, "Kael Vantor llegó a la ciudad ficticia.")
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.entities_status, TranscriptionJob.ENTITIES_DONE)
+        self.assertIn("1 nota(s) nueva(s)", self.job.entities_log)
+        self.assertIn("un guardia sin nombre", self.job.entities_log)
+
+        note_path = Path(self.vault_path) / "campaña" / "personajes" / "Kael Vantor.md"
+        self.assertTrue(note_path.exists())
+
+        partida_text = self.partida_path.read_text(encoding="utf-8")
+        self.assertIn("### Personajes\n- [[Kael Vantor]]", partida_text)
+
+    @patch("orchestrator.tasks.run_ingestion", side_effect=RuntimeError("claude no disponible"))
+    def test_marks_error_and_logs_it_when_claude_code_fails(self, mock_run_ingestion):
+        process_entities.call_local(self.job.pk)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.entities_status, TranscriptionJob.ENTITIES_ERROR)
+        self.assertIn("claude no disponible", self.job.entities_error_message)
+        self.assertIn("Error:", self.job.entities_log)
+
+    def test_errors_loudly_if_the_partida_has_no_resumen_section(self):
+        self.partida_path.write_text("sin encabezado de resumen", encoding="utf-8")
+
+        process_entities.call_local(self.job.pk)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.entities_status, TranscriptionJob.ENTITIES_ERROR)

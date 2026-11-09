@@ -4,11 +4,13 @@ from pathlib import Path
 
 from huey.contrib.djhuey import db_task
 
+from core.ingestion import run_ingestion
 from core.summary import chunk_transcript, filter_by_speaker, stream_summary
 from core.transcription import get_audio_duration, load_model
 
+from .entities import apply_entity_action, list_existing_entities
 from .models import TranscriptionJob
-from .partida import write_partida_note
+from .partida import read_resumen_section, update_partida_entities, write_partida_note
 
 # How often summary_live_preview gets persisted while streaming — a save on every single
 # token would hammer SQLite for no visible benefit given the UI polls every 3s anyway.
@@ -210,4 +212,62 @@ def run_generate_summary(job_id: int, master_speaker: str) -> None:
                 "summary_live_preview",
                 "updated_at",
             ]
+        )
+
+
+@db_task()
+def process_entities(job_id: int) -> None:
+    """Classifies and routes a job's already-generated Partida summary into the campaign
+    vault's entity notes (Tema #9) — the resto of Pipeline de ingesta y enrutamiento.md that
+    Tema #7 explicitly left unimplemented. Huey task, same pattern as run_generate_summary:
+    a single (non-streaming) call to core.ingestion.run_ingestion classifies the whole
+    "## Resumen" text at once — the resumen is already the curated, complete lore recap
+    (Tema #7), so there's no evidence yet that it needs chunking the way the raw transcript
+    did.
+
+    For each detected entity, orchestrator.entities.apply_entity_action decides new-vs-
+    existing by checking the filesystem directly (not by trusting Claude's own judgment),
+    then writes the note. Finishes by filling the Partida's "## Entidades nuevas"/
+    "## Entidades actualizadas" sections — the last piece Esquema del vault de campaña.md
+    describes and no code wrote until now.
+    """
+    job = TranscriptionJob.objects.select_related("project").get(pk=job_id)
+    try:
+        job.append_entities_log("Leyendo el resumen de la Partida…")
+        partida_path = Path(job.partida_path)
+        resumen = read_resumen_section(partida_path)
+        if not resumen:
+            raise ValueError("La Partida no tiene contenido en '## Resumen' para procesar.")
+
+        job.append_entities_log("Clasificando entidades con Claude Code…")
+        existing = list_existing_entities(job.project.vault_path)
+        result = run_ingestion(resumen, existing)
+
+        partida_link = f"[[{partida_path.stem}]]"
+        created: list[tuple[str, str]] = []
+        updated: list[tuple[str, str]] = []
+        for action in result.entities:
+            _, was_created = apply_entity_action(job.project.vault_path, action, partida_link)
+            (created if was_created else updated).append((action.key, action.nombre))
+
+        if result.ambiguous:
+            job.append_entities_log(
+                "Menciones ambiguas, sin nota: " + "; ".join(result.ambiguous)
+            )
+
+        job.append_entities_log("Actualizando la Partida con las entidades detectadas…")
+        update_partida_entities(partida_path, created, updated)
+
+        job.entities_status = TranscriptionJob.ENTITIES_DONE
+        job.append_entities_log(
+            f"Listo — {len(created)} nota(s) nueva(s), {len(updated)} actualizada(s), "
+            f"{len(result.ambiguous)} mención(es) ambigua(s)."
+        )
+        job.save(update_fields=["entities_status", "updated_at"])
+    except Exception as exc:
+        job.entities_status = TranscriptionJob.ENTITIES_ERROR
+        job.entities_error_message = str(exc)
+        job.append_entities_log(f"Error: {exc}")
+        job.save(
+            update_fields=["entities_status", "entities_error_message", "updated_at"]
         )

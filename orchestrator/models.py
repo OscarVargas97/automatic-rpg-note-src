@@ -147,6 +147,26 @@ class TranscriptionJob(models.Model):
         "summary_status leaves 'in_progress'.",
     )
     summary_error_message = models.TextField(blank=True, default="")
+    ENTITIES_NOT_STARTED = "not_started"
+    ENTITIES_IN_PROGRESS = "in_progress"
+    ENTITIES_DONE = "done"
+    ENTITIES_ERROR = "error"
+    ENTITIES_STATUS_CHOICES = [
+        (ENTITIES_NOT_STARTED, "Sin procesar"),
+        (ENTITIES_IN_PROGRESS, "Procesando"),
+        (ENTITIES_DONE, "Listo"),
+        (ENTITIES_ERROR, "Error"),
+    ]
+    entities_status = models.CharField(
+        max_length=20, choices=ENTITIES_STATUS_CHOICES, default=ENTITIES_NOT_STARTED
+    )
+    entities_log = models.TextField(
+        blank=True,
+        default="",
+        help_text="Phase-by-phase progress log for the background entity ingestion "
+        "(Tema #9) — same shape as summary_log.",
+    )
+    entities_error_message = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -177,12 +197,47 @@ class TranscriptionJob(models.Model):
         self.summary_log = f"{self.summary_log}[{timestamp}] {message}\n"
         self.save(update_fields=["summary_log", "updated_at"])
 
+    def retry(self) -> None:
+        """Re-queues a failed transcription from scratch (Tema #8), reusing the same
+        UploadedAudio rows — no re-upload needed. Deletes the partial raw file left by the
+        failed attempt, if any: unlike a Partida note, this is disposable intermediate
+        output from an attempt that never finished, not lore a human wrote, so it doesn't
+        fall under "nunca se borra contenido real"."""
+        if self.raw_path:
+            Path(self.raw_path).unlink(missing_ok=True)
+        self.status = self.PENDING
+        self.progress = 0.0
+        self.error_message = ""
+        self.raw_path = ""
+        self.save(
+            update_fields=["status", "progress", "error_message", "raw_path", "updated_at"]
+        )
+
+    def mark_as_failed(self, reason: str) -> None:
+        """Manual escape hatch for a job stuck in_progress without advancing (Tema #8) — no
+        automatic staleness detection (no real incident yet to calibrate a time threshold
+        against, see decision log). Puts the job in the same error state a normal
+        transcription failure would, so the retry button appears."""
+        self.status = self.ERROR
+        self.error_message = reason
+        self.save(update_fields=["status", "error_message", "updated_at"])
+
+    def append_entities_log(self, message: str) -> None:
+        """Same shape as append_summary_log, for the entity-ingestion background job."""
+        timestamp = timezone.now().strftime("%H:%M:%S")
+        self.entities_log = f"{self.entities_log}[{timestamp}] {message}\n"
+        self.save(update_fields=["entities_log", "updated_at"])
+
     def discard_summary(self) -> None:
         """Forgets this job's generated summary so the "generar" form reappears — Tema #7
         ronda 4. Never deletes the Partida note file on disk: only the reference in the job
         is cleared, matching "nunca borra contenido real" (see the ronda-3 incident that
         this rule exists to prevent). The orphaned note, if any, is left for a human to deal
-        with; the next generation gets a fresh, higher numero_de_sesion."""
+        with; the next generation gets a fresh, higher numero_de_sesion.
+
+        Also resets the entity-ingestion fields (Tema #9): they were tied to the
+        partida_path being cleared here, so a stale "Listo" would block reprocessing the
+        summary this job generates next without actually describing it anymore."""
         self.master_speaker = ""
         self.partida_path = ""
         self.summary_input_tokens = None
@@ -192,6 +247,9 @@ class TranscriptionJob(models.Model):
         self.summary_log = ""
         self.summary_live_preview = ""
         self.summary_error_message = ""
+        self.entities_status = self.ENTITIES_NOT_STARTED
+        self.entities_log = ""
+        self.entities_error_message = ""
         self.save(
             update_fields=[
                 "master_speaker",
@@ -203,6 +261,9 @@ class TranscriptionJob(models.Model):
                 "summary_log",
                 "summary_live_preview",
                 "summary_error_message",
+                "entities_status",
+                "entities_log",
+                "entities_error_message",
                 "updated_at",
             ]
         )
